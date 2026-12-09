@@ -35,16 +35,23 @@ if [[ $ACTION == _stream ]]; then
   selection_file=${3:-}
   auth=()
   [[ -n $TEXTKIT_API_KEY ]] && auth=(-H "Authorization: Bearer $TEXTKIT_API_KEY")
+  # Colors from the Omarchy theme: its accent for headings and bullets (the terminal's blue
+  # elsewhere); text and background are the terminal's own, so it reads well in light or dark themes.
+  accent=$'\e[34m'
+  theme_colors="$HOME/.local/state/omarchy/current/theme/colors.toml"
+  if hex=$(sed -n 's/^accent *= *"#\([0-9a-fA-F]\{6\}\)".*/\1/p' "$theme_colors" 2>/dev/null) && [[ -n $hex ]]; then
+    accent=$(printf '\e[38;2;%d;%d;%dm' "0x${hex:0:2}" "0x${hex:2:2}" "0x${hex:4:2}")
+  fi
   width=$(($(tput cols 2>/dev/null || echo 90) - 4))
   ((width > 100)) && width=100
   printf '\e[?25l' # hide cursor while streaming
   if [[ -s $selection_file ]]; then
     # The selected text, quoted and dimmed, as a header.
     quoted=$(tr '\n' ' ' <"$selection_file" | sed 's/  */ /g' | cut -c1-400)
-    printf '%s\n' "$quoted" | fold -s -w $((width - 4)) | sed $'s/^/  \e[2m│ /; s/$/\e[0m/'
+    printf '%s\n' "$quoted" | fold -s -w $((width - 4)) | sed "s/^/  ${accent}│\x1b[0m \x1b[3m/; s/\$/\x1b[0m/"
     printf '\n'
   fi
-  printf '  \e[2m%s\e[0m' "$(msg 'Pensando…' 'Thinking…')"
+  printf '  \e[3m%s\e[0m' "$(msg 'Pensando…' 'Thinking…')"
   curl -sN --max-time 180 "${auth[@]}" -H "Content-Type: application/json" -d @"$payload_file" "$TEXTKIT_API_URL" |
     while IFS= read -r line; do
       [[ $line == "data: "* ]] || continue
@@ -52,7 +59,7 @@ if [[ $ACTION == _stream ]]; then
       [[ $data == "[DONE]" ]] && break
       jq -j '.choices[0].delta.content // empty' <<<"$data" 2>/dev/null
     done |
-    gawk -v width="$width" -v noreply="$(msg 'No hubo respuesta del modelo local.' 'The local model did not answer.')" '
+    gawk -v width="$width" -v acc="$accent" -v noreply="$(msg 'No hubo respuesta del modelo local.' 'The local model did not answer.')" '
       function vlen(s) { return length(gensub(/\033\[[0-9;]*m/, "", "g", s)) }
       function inline(s) {
         s = gensub(/\*\*([^*]+)\*\*/, "\033[1m\\1\033[22m", "g", s)
@@ -74,16 +81,16 @@ if [[ $ACTION == _stream ]]; then
         line = $0
         if (line ~ /^[[:space:]]*$/) { if (!blank) print ""; blank = 1; fflush(); next }
         blank = 0
-        if (match(line, /^#+ +/)) { print "  \033[1;36m" inline(substr(line, RLENGTH + 1)) "\033[0m"; fflush(); next }
-        if (match(line, /^\*\*[^*]+\*\*:?[[:space:]]*$/)) { print "  \033[1;36m" gensub(/\*\*/, "", "g", line) "\033[0m"; fflush(); next }
-        if (match(line, /^( *)[-*] +/)) { d = length(gensub(/[^ ].*/, "", 1, line)); pad = sprintf("%*s", 2 + d, ""); emit(inline(substr(line, RLENGTH + 1)), pad "\033[36m•\033[0m ", pad "  "); next }
-        if (match(line, /^ *[0-9]+[.)] +/)) { num = substr(line, 1, RLENGTH); gsub(/ /, "", num); emit(inline(substr(line, RLENGTH + 1)), "  \033[36m" num "\033[0m ", "     "); next }
-        if (match(line, /^> */)) { emit(inline(substr(line, RLENGTH + 1)), "  \033[2m│\033[0m ", "  \033[2m│\033[0m "); next }
+        if (match(line, /^#+ +/)) { print "  \033[1m" acc inline(substr(line, RLENGTH + 1)) "\033[0m"; fflush(); next }
+        if (match(line, /^\*\*[^*]+\*\*:?[[:space:]]*$/)) { print "  \033[1m" acc gensub(/\*\*/, "", "g", line) "\033[0m"; fflush(); next }
+        if (match(line, /^( *)[-*] +/)) { d = length(gensub(/[^ ].*/, "", 1, line)); pad = sprintf("%*s", 2 + d, ""); emit(inline(substr(line, RLENGTH + 1)), pad acc "•\033[0m ", pad "  "); next }
+        if (match(line, /^ *[0-9]+[.)] +/)) { num = substr(line, 1, RLENGTH); gsub(/ /, "", num); emit(inline(substr(line, RLENGTH + 1)), "  " acc num "\033[0m ", "     "); next }
+        if (match(line, /^> */)) { emit(inline(substr(line, RLENGTH + 1)), "  " acc "│\033[0m ", "  " acc "│\033[0m "); next }
         emit(inline(line), "  ", "  ")
       }
       END { if (!started) printf "\r\033[K  %s\n", noreply }'
   rm -f "$payload_file" "$selection_file"
-  printf '\n  \e[2m%s\e[0m\e[?25h' "$(msg 'q o Esc para cerrar' 'q or Esc to close')"
+  printf '\n  %s%s\e[0m %s\e[?25h' "$accent" "q / Esc" "$(msg 'para cerrar' 'to close')"
   while IFS= read -rsn1 key; do [[ $key == q || $key == $'\e' ]] && break; done
   exit 0
 fi
