@@ -1,0 +1,10 @@
+[Unit]
+Description=Check every minute whether the local text model is idle
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

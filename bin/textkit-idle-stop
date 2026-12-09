@@ -1,0 +1,11 @@
+#!/bin/bash
+# Stop the local text model when textkit hasn't used it for TEXTKIT_IDLE_MINUTES (default 30).
+# Run every minute by textkit-idle-stop.timer. --unless-used keeps models an agent is holding.
+source "${XDG_CONFIG_HOME:-$HOME/.config}/textkit/env" 2>/dev/null
+idle_minutes=${TEXTKIT_IDLE_MINUTES:-30}
+stamp="${XDG_RUNTIME_DIR:-/tmp}/textkit.last-used"
+[[ -n ${TEXTKIT_RECIPE:-} ]] || exit 0
+omarchy models status --json 2>/dev/null | jq -e --arg r "$TEXTKIT_RECIPE" '.models[$r].sub_state == "running"' >/dev/null || exit 0
+if [[ ! -f $stamp ]] || (( $(date +%s) - $(stat -c %Y "$stamp") > idle_minutes * 60 )); then
+  omarchy models stop --unless-used "$TEXTKIT_RECIPE"
+fi

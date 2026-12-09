@@ -1,0 +1,183 @@
+#!/bin/bash
+# textkit — act on the currently selected text with a local LLM (or Claude for `ask`).
+#
+#   textkit fix        Fix spelling/grammar with minimal edits, replace the selection
+#   textkit translate  Spanish <-> English, replace the selection
+#   textkit explain    Translate/explain the selection in a floating window (no changes)
+#   textkit ask        Ask an AI agent of your choice about the selection (via page2md ask)
+#
+# The selection is read from the primary selection (whatever is highlighted).
+# Personal words that must never be "corrected": ~/.config/textkit/words.txt (one per line).
+set -uo pipefail
+
+ACTION=${1:-}
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/textkit"
+WORDS_FILE="$CONFIG_DIR/words.txt"
+ENV_FILE="$CONFIG_DIR/env"
+# Local OpenAI-compatible endpoint (llama.cpp via `omarchy models`); overridable in $ENV_FILE.
+TEXTKIT_API_URL="http://127.0.0.1:8080/v1/chat/completions"
+TEXTKIT_API_KEY=""
+TEXTKIT_MODEL="local"
+TEXTKIT_RECIPE=""            # omarchy models recipe to start on demand (empty = don't manage)
+TEXTKIT_REASONING_EFFORT=0.2 # Inkling always reasons a little; 0.2 keeps quality with low latency
+TEXTKIT_LANGUAGE=""          # es | en for messages and explanations (empty: follow $LANG)
+# shellcheck disable=SC1090
+[[ -f $ENV_FILE ]] && source "$ENV_FILE"
+[[ $TEXTKIT_LANGUAGE == es || $TEXTKIT_LANGUAGE == en ]] || { [[ ${LANG:-} == es* ]] && TEXTKIT_LANGUAGE=es || TEXTKIT_LANGUAGE=en; }
+
+# msg <spanish> <english>
+msg() { [[ $TEXTKIT_LANGUAGE == es ]] && printf '%s' "$1" || printf '%s' "$2"; }
+
+notify() { notify-send -a textkit -t "${2:-3000}" "textkit" "$1"; }
+
+if [[ $ACTION == _stream ]]; then
+  payload_file=$2
+  selection_file=${3:-}
+  auth=()
+  [[ -n $TEXTKIT_API_KEY ]] && auth=(-H "Authorization: Bearer $TEXTKIT_API_KEY")
+  width=$(($(tput cols 2>/dev/null || echo 90) - 4))
+  ((width > 100)) && width=100
+  printf '\e[?25l' # hide cursor while streaming
+  if [[ -s $selection_file ]]; then
+    # The selected text, quoted and dimmed, as a header.
+    quoted=$(tr '\n' ' ' <"$selection_file" | sed 's/  */ /g' | cut -c1-400)
+    printf '%s\n' "$quoted" | fold -s -w $((width - 4)) | sed $'s/^/  \e[2m│ /; s/$/\e[0m/'
+    printf '\n'
+  fi
+  printf '  \e[2m%s\e[0m' "$(msg 'Pensando…' 'Thinking…')"
+  curl -sN --max-time 180 "${auth[@]}" -H "Content-Type: application/json" -d @"$payload_file" "$TEXTKIT_API_URL" |
+    while IFS= read -r line; do
+      [[ $line == "data: "* ]] || continue
+      data=${line#data: }
+      [[ $data == "[DONE]" ]] && break
+      jq -j '.choices[0].delta.content // empty' <<<"$data" 2>/dev/null
+    done |
+    gawk -v width="$width" -v noreply="$(msg 'No hubo respuesta del modelo local.' 'The local model did not answer.')" '
+      function vlen(s) { return length(gensub(/\033\[[0-9;]*m/, "", "g", s)) }
+      function inline(s) {
+        s = gensub(/\*\*([^*]+)\*\*/, "\033[1m\\1\033[22m", "g", s)
+        s = gensub(/(^|[^*])\*([^* ][^*]*)\*/, "\\1\033[3m\\2\033[23m", "g", s)
+        s = gensub(/`([^`]+)`/, "\033[33m\\1\033[39m", "g", s)
+        return s
+      }
+      function emit(text, first, rest,    n, words, i, cur, has) {
+        n = split(text, words, / +/); cur = first; has = 0
+        for (i = 1; i <= n; i++) {
+          if (words[i] == "") continue
+          if (has && vlen(cur) + 1 + vlen(words[i]) > width) { print cur; cur = rest; has = 0 }
+          cur = cur (has ? " " : "") words[i]; has = 1
+        }
+        print cur; fflush()
+      }
+      {
+        if (!started) { printf "\r\033[K"; started = 1 }
+        line = $0
+        if (line ~ /^[[:space:]]*$/) { if (!blank) print ""; blank = 1; fflush(); next }
+        blank = 0
+        if (match(line, /^#+ +/)) { print "  \033[1;36m" inline(substr(line, RLENGTH + 1)) "\033[0m"; fflush(); next }
+        if (match(line, /^\*\*[^*]+\*\*:?[[:space:]]*$/)) { print "  \033[1;36m" gensub(/\*\*/, "", "g", line) "\033[0m"; fflush(); next }
+        if (match(line, /^( *)[-*] +/)) { d = length(gensub(/[^ ].*/, "", 1, line)); pad = sprintf("%*s", 2 + d, ""); emit(inline(substr(line, RLENGTH + 1)), pad "\033[36m•\033[0m ", pad "  "); next }
+        if (match(line, /^ *[0-9]+[.)] +/)) { num = substr(line, 1, RLENGTH); gsub(/ /, "", num); emit(inline(substr(line, RLENGTH + 1)), "  \033[36m" num "\033[0m ", "     "); next }
+        if (match(line, /^> */)) { emit(inline(substr(line, RLENGTH + 1)), "  \033[2m│\033[0m ", "  \033[2m│\033[0m "); next }
+        emit(inline(line), "  ", "  ")
+      }
+      END { if (!started) printf "\r\033[K  %s\n", noreply }'
+  rm -f "$payload_file" "$selection_file"
+  printf '\n  \e[2m%s\e[0m\e[?25h' "$(msg 'q o Esc para cerrar' 'q or Esc to close')"
+  while IFS= read -rsn1 key; do [[ $key == q || $key == $'\e' ]] && break; done
+  exit 0
+fi
+
+selection=$(wl-paste --primary --no-newline 2>/dev/null || true)
+if [[ -z ${selection//[[:space:]]/} ]]; then
+  notify "$(msg 'Selecciona un texto primero.' 'Select some text first.')"
+  exit 1
+fi
+
+words=""
+[[ -f $WORDS_FILE ]] && words=$(grep -v '^\s*#' "$WORDS_FILE" | grep -v '^\s*$' | paste -sd, -)
+
+case "$ACTION" in
+fix)
+  system="You are a careful proofreader for Spanish and English text. Fix only clear spelling, accent (tildes), punctuation, agreement and verb-tense mistakes. Make the minimum number of changes. Keep the original language, wording, tone, line breaks and formatting. Never change words you do not recognize: names, brands, slang, abbreviations, code, URLs and technical terms stay exactly as written. Output only the corrected text, with no quotes, notes or explanations."
+  [[ -n $words ]] && system+=" These words are correct as written and must not be changed: $words."
+  ;;
+translate)
+  system="You are a translator. If the text is in Spanish, translate it to natural English. If it is in any other language, translate it to natural Latin American Spanish. Keep the meaning, tone, formatting, line breaks, names, code and URLs. Output only the translation, with no quotes, notes or explanations."
+  [[ -n $words ]] && system+=" Keep these terms unchanged: $words."
+  ;;
+explain)
+  language=$(msg Spanish English)
+  system="You are a patient tutor. The user selected this text while reading and wants to understand it. Answer in $language using simple Markdown (bold, short bullet lists, inline code). Focus on explaining, not translating: what it means, the concepts and jargon involved, the context or what is implied, and why it matters; add a tiny example when it helps. Only if the text is not in $language, start with a line '**$(msg Traducción Translation)**' and a faithful one-paragraph translation, then the line '**$(msg Explicación Explanation)**'. If it is already in $language, go straight to the explanation with no heading. No preamble, no closing remarks. Be concise: what a smart friend would say in under a minute."
+  ;;
+ask)
+  # Cloud: page2md shows its model menu and opens the chosen agent (see page2md).
+  printf '%s' "$selection" | exec page2md ask --selection -
+  ;;
+*)
+  echo "usage: textkit fix|translate|explain|ask" >&2
+  exit 2
+  ;;
+esac
+
+STAMP="${XDG_RUNTIME_DIR:-/tmp}/textkit.last-used"
+touch "$STAMP" # read by textkit-idle-stop to unload the model after a quiet period
+
+# Start the local model on demand (it is stopped when idle to free the GPU).
+if [[ -n $TEXTKIT_RECIPE ]] && ! curl -sf --max-time 2 -o /dev/null "${TEXTKIT_API_URL%/chat/completions}/models" -H "Authorization: Bearer $TEXTKIT_API_KEY"; then
+  notify "$(msg 'Encendiendo el modelo local (~10 s)…' 'Starting the local model (~10 s)…')" 8000
+  omarchy models start "$TEXTKIT_RECIPE" >/dev/null 2>&1
+  for _ in $(seq 1 90); do
+    curl -sf --max-time 2 -o /dev/null "${TEXTKIT_API_URL%/chat/completions}/models" -H "Authorization: Bearer $TEXTKIT_API_KEY" && break
+    sleep 1
+  done
+fi
+
+if [[ $ACTION == explain ]]; then
+  # Stream the answer into a floating window so text shows up as soon as the model starts.
+  payload_file=$(mktemp --suffix=.json)
+  selection_file=$(mktemp --suffix=.txt)
+  printf '%s' "$selection" >"$selection_file"
+  jq -n --arg model "$TEXTKIT_MODEL" --arg system "$system" --arg text "$selection" --argjson effort "$TEXTKIT_REASONING_EFFORT" \
+    '{model: $model, temperature: 0.2, stream: true, chat_template_kwargs: {reasoning_effort: $effort},
+      messages: [{role: "system", content: $system}, {role: "user", content: $text}]}' >"$payload_file"
+  exec setsid uwsm-app -- xdg-terminal-exec --app-id=org.omarchy.terminal --title="$(msg Explicación Explanation)" \
+    -e "$0" _stream "$payload_file" "$selection_file"
+fi
+
+notify "$(msg 'Pensando…' 'Thinking…')" 1500
+
+auth=()
+[[ -n $TEXTKIT_API_KEY ]] && auth=(-H "Authorization: Bearer $TEXTKIT_API_KEY")
+payload=$(jq -n --arg model "$TEXTKIT_MODEL" --arg system "$system" --arg text "$selection" --argjson effort "$TEXTKIT_REASONING_EFFORT" \
+  '{model: $model, temperature: 0.2, stream: false,
+    chat_template_kwargs: {reasoning_effort: $effort},
+    messages: [{role: "system", content: $system}, {role: "user", content: $text}]}')
+
+response=$(curl -sS --max-time 120 "${auth[@]}" -H "Content-Type: application/json" -d "$payload" "$TEXTKIT_API_URL" 2>&1)
+result=$(jq -r '.choices[0].message.content // empty' <<<"$response" 2>/dev/null)
+# Drop a leading blank line some models emit.
+result=$(sed -e '/./,$!d' <<<"$result")
+
+if [[ -z $result ]]; then
+  notify "$(msg 'No pude obtener respuesta del modelo local. ¿Está encendido?' 'No answer from the local model. Is it running?')" 6000
+  echo "$response" >&2
+  exit 1
+fi
+
+case "$ACTION" in
+fix | translate)
+  if [[ $result == "$selection" ]]; then
+    notify "$(msg 'Sin cambios: el texto ya estaba bien.' 'No changes: the text was already fine.')"
+    exit 0
+  fi
+  previous=$(wl-paste --no-newline 2>/dev/null || true)
+  printf '%s' "$result" | wl-copy
+  printf '%s' "$result" | wl-copy --primary
+  sleep 0.1
+  # Shift+Insert pastes over the still-active selection in GUI apps and terminals alike.
+  wtype -M shift -k Insert -m shift
+  # Restore the previous clipboard shortly after, so nothing else is lost.
+  ( sleep 1.5; printf '%s' "$previous" | wl-copy ) &
+  ;;
+esac

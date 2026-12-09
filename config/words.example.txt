@@ -1,0 +1,3 @@
+# Words textkit must never "correct" (one per line): names, brands, slang, jargon.
+Omarchy
+Hyprland

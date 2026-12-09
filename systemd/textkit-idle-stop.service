@@ -1,0 +1,6 @@
+[Unit]
+Description=Stop the local text model when textkit is idle
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/textkit-idle-stop
